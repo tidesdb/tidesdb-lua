@@ -1831,6 +1831,6 @@ end
 tidesdb.TidesDB = TidesDB
 
 -- Version
-tidesdb._VERSION = "0.7.2"
+tidesdb._VERSION = "0.8.0"
 
 return tidesdb

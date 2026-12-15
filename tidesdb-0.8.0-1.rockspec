@@ -1,15 +1,15 @@
 package = "tidesdb"
-version = "0.7.2-1"
+version = "0.8.0-1"
 source = {
    url = "git://github.com/tidesdb/tidesdb-lua.git",
-   tag = "v0.7.2"
+   tag = "v0.8.0"
 }
 description = {
    summary = "Official Lua bindings for TidesDB - A high-performance embedded key-value storage engine",
    detailed = [[
       TidesDB is a fast and efficient key-value storage engine library written in C.
       The underlying data structure is based on a log-structured merge-tree (LSM-tree).
-      This Lua binding provides a safe, idiomatic Lua interface to TidesDB with full
+      This Lua binding provides a LuaJIT FFI interface to TidesDB 10.3.0 with full
       support for all features including MVCC transactions, column families, iterators,
       TTL, compression, and bloom filters.
    ]],
