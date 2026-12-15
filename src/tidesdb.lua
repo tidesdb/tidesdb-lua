@@ -839,6 +839,16 @@ function Iterator:key_value()
     return take_buffer(key_ptr[0], key_size[0]), take_buffer(value_ptr[0], value_size[0])
 end
 
+-- The current entry's expiry as an absolute Unix timestamp in seconds, or -1 when it never
+-- expires
+function Iterator:ttl()
+    check_iter(self)
+    local ttl = ffi.new("time_t[1]")
+    local result = lib.tidesdb_iter_ttl(self._iter, ttl)
+    check_result(result, "failed to get ttl")
+    return tonumber(ttl[0])
+end
+
 function Iterator:close()
     if not self._closed and self._iter ~= nil then
         lib.tidesdb_iter_free(self._iter)
@@ -918,8 +928,56 @@ function ColumnFamily:update_runtime_config(config, persist_to_disk)
     check_result(result, "failed to update runtime config")
 end
 
+-- Wrap a Lua function as a commit hook callback. Each op reaches the function as a table
+-- holding key, value (nil for every delete), range_end (the exclusive upper bound of a range
+-- or prefix delete, which the library carries in the value of a delete, nil otherwise), ttl
+-- (the absolute expiry the engine stored, -1 for none) and is_delete. An error raised by the
+-- function counts as a failed hook, which the engine logs without undoing the commit.
+local function commit_hook_callback(fn)
+    return ffi.cast("tidesdb_commit_hook_fn", function(ops, num_ops, commit_seq, _)
+        local list = {}
+        for i = 0, num_ops - 1 do
+            local op = ops[i]
+            local is_delete = op.is_delete ~= 0
+            local bytes = ""
+            if op.value ~= nil and op.value_size > 0 then
+                bytes = ffi.string(op.value, op.value_size)
+            end
+            local value, range_end = nil, nil
+            if not is_delete then
+                value = bytes
+            elseif bytes ~= "" then
+                range_end = bytes
+            end
+            list[i + 1] = {
+                key = ffi.string(op.key, op.key_size),
+                value = value,
+                range_end = range_end,
+                ttl = tonumber(op.ttl),
+                is_delete = is_delete,
+            }
+        end
+        local ok, rc = pcall(fn, list, commit_seq)
+        if not ok then
+            return -1
+        end
+        return tonumber(rc) or 0
+    end)
+end
+
+-- Install a commit hook, called synchronously on the committing thread with every batch a
+-- commit or commit_prepared writes to this family, once it is logged, applied and visible.
+-- fn is either a Lua function taking (ops, commit_seq), with commit_seq as uint64_t cdata
+-- and ops as described on commit_hook_callback above, or an ffi callback of type
+-- tidesdb_commit_hook_fn taking ctx as its last argument. A Lua function is wrapped here and
+-- the wrapper is kept alive, replaced or not, until the database closes.
 function ColumnFamily:set_commit_hook(fn, ctx)
     check_db(self._db)
+    if type(fn) == "function" then
+        fn = commit_hook_callback(fn)
+        table.insert(self._db._hooks, fn)
+        ctx = nil
+    end
     local result = lib.tidesdb_cf_set_commit_hook(self._db._db, self._cf, fn, ctx)
     check_result(result, "failed to set commit hook")
 end
@@ -1182,6 +1240,19 @@ function Transaction:new_iterator(cf)
     local iter_ptr = ffi.new("tidesdb_iter_t*[1]")
     local result = lib.tidesdb_iter_new(self._txn, cf._cf, iter_ptr)
     check_result(result, "failed to create iterator")
+    return Iterator.new(iter_ptr[0], self._db)
+end
+
+-- An iterator that opens only the sstables whose key range meets [lower, upper], which
+-- makes a narrow scan of a large family cost what the band costs. The range is a promise
+-- rather than a fence. Results are defined only inside it, so seek inside it and stop at
+-- upper yourself; outside it a key that exists may read as absent.
+function Transaction:new_range_iterator(cf, lower, upper)
+    check_txn(self)
+    local iter_ptr = ffi.new("tidesdb_iter_t*[1]")
+    local result = lib.tidesdb_iter_new_range(self._txn, cf._cf, lower, #lower, upper, #upper,
+        iter_ptr)
+    check_result(result, "failed to create range iterator")
     return Iterator.new(iter_ptr[0], self._db)
 end
 
