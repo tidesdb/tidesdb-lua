@@ -18,8 +18,10 @@
 #include <stdio.h>
 #include <tidesdb/db.h>
 
-#define SIZE(type) printf("%s sizeof %zu\n", #type, sizeof(type))
-#define FIELD(type, field) printf("%s %s %zu\n", #type, #field, offsetof(type, field))
+/* printed through unsigned long, since the msvcrt printf of older MinGW lacks %zu */
+#define SIZE(type) printf("%s sizeof %lu\n", #type, (unsigned long)sizeof(type))
+#define FIELD(type, field) \
+    printf("%s %s %lu\n", #type, #field, (unsigned long)offsetof(type, field))
 
 int main(void)
 {
