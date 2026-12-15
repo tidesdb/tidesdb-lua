@@ -609,6 +609,16 @@ local function check_result(result, context)
     end
 end
 
+-- Refuse an isolation level outside the enum with TDB_ERR_INVALID_ARGS before it reaches the
+-- library, which reports such a level as out of memory instead of as an invalid argument
+local function check_isolation(isolation, context)
+    if type(isolation) ~= "number" or isolation % 1 ~= 0
+        or isolation < tidesdb.IsolationLevel.READ_UNCOMMITTED
+        or isolation > tidesdb.IsolationLevel.SERIALIZABLE then
+        error(TidesDBError.from_code(tidesdb.TDB_ERR_INVALID_ARGS, context))
+    end
+end
+
 -- A short description of a result code, as the library words it. Never nil; an unknown code
 -- describes itself as unknown.
 function tidesdb.strerror(code)
@@ -1258,6 +1268,7 @@ end
 -- level and a fresh snapshot. Iterators still open under it are detached.
 function Transaction:reset(isolation)
     check_txn(self)
+    check_isolation(isolation, "failed to reset transaction")
     local result = lib.tidesdb_txn_reset(self._txn, isolation)
     check_result(result, "failed to reset transaction")
 end
@@ -1569,6 +1580,7 @@ end
 
 function TidesDB:begin_txn_with_isolation(isolation)
     check_db(self)
+    check_isolation(isolation, "failed to begin transaction with isolation")
     local txn_ptr = ffi.new("tidesdb_txn_t*[1]")
     local result = lib.tidesdb_txn_begin_with_isolation(self._db, isolation, txn_ptr)
     check_result(result, "failed to begin transaction with isolation")

@@ -930,10 +930,12 @@ function tests.test_isolation_levels()
         txn:commit()
         txn:free()
     end
-    -- the header promises TDB_ERR_INVALID_ARGS here, but 10.3.0 reports TDB_ERR_MEMORY, so
-    -- only the refusal is checked
-    assert_error(function() db:begin_txn_with_isolation(99) end,
-        "an isolation level outside the enum")
+    assert_code(function() db:begin_txn_with_isolation(99) end, tidesdb.TDB_ERR_INVALID_ARGS,
+        "an isolation level above the enum")
+    assert_code(function() db:begin_txn_with_isolation(-1) end, tidesdb.TDB_ERR_INVALID_ARGS,
+        "an isolation level below the enum")
+    assert_code(function() db:begin_txn_with_isolation(nil) end, tidesdb.TDB_ERR_INVALID_ARGS,
+        "a missing isolation level")
 
     -- READ_COMMITTED sees a commit made after it began, REPEATABLE_READ does not
     local rc = db:begin_txn_with_isolation(tidesdb.IsolationLevel.READ_COMMITTED)
@@ -1508,6 +1510,8 @@ function tests.test_transaction_reset()
     txn:put(cf, "key2", "value2")
     txn:commit()
 
+    assert_code(function() txn:reset(99) end, tidesdb.TDB_ERR_INVALID_ARGS,
+        "reset to an isolation level outside the enum")
     txn:reset(tidesdb.IsolationLevel.SERIALIZABLE)
     txn:put(cf, "key3", "value3")
     txn:commit()

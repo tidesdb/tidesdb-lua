@@ -461,7 +461,7 @@ Rolling back to or releasing a savepoint that does not exist raises `TDB_ERR_NOT
 
 #### Transaction Reset
 
-`reset` discards a transaction's state, committed or not, and begins it again at a new isolation level with a fresh snapshot. It also restores the database's default timeout, clears any pending abort request, and detaches the iterators still open under it:
+`reset` discards a transaction's state, committed or not, and begins it again at a new isolation level with a fresh snapshot. It also restores the database's default timeout, clears any pending abort request, and detaches the iterators still open under it. A level outside `tidesdb.IsolationLevel` raises `TDB_ERR_INVALID_ARGS` and leaves the transaction as it was, and `begin_txn_with_isolation` refuses one the same way:
 
 ```lua
 local txn = db:begin_txn()
