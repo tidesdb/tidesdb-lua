@@ -544,6 +544,22 @@ tidesdb.TxnState = {
     ABORTED = 3,
 }
 
+-- The places a writer can be made to wait, indexing get_stall_stats
+tidesdb.StallReason = {
+    WAL_APPEND = 0,
+    ROTATE_LOCK = 1,
+    ROTATE_WORK = 2,
+    ADMISSION = 3,
+    MANIFEST_COMMIT = 4,
+}
+
+-- The kinds of file the engine writes, indexing get_io_stats
+tidesdb.IoClass = {
+    SSTABLE = 0,
+    WAL = 1,
+    VLOG = 2,
+}
+
 -- TidesDBError class
 local TidesDBError = {}
 TidesDBError.__index = TidesDBError
@@ -603,6 +619,16 @@ end
 -- CompressionAlgorithm.NONE is always available.
 function tidesdb.compression_available(algorithm)
     return lib.tidesdb_compression_available(algorithm) ~= 0
+end
+
+-- The library's stable short name for a StallReason, "unknown" outside the enum
+function tidesdb.stall_reason_name(reason)
+    return ffi.string(lib.tidesdb_stall_reason_name(reason))
+end
+
+-- The library's stable short name for an IoClass, "unknown" outside the enum
+function tidesdb.io_class_name(class)
+    return ffi.string(lib.tidesdb_io_class_name(class))
 end
 
 -- Raise this process's open-file ceiling toward `desired` descriptors. Call
@@ -986,6 +1012,81 @@ function ColumnFamily:clear_commit_hook()
     check_db(self._db)
     local result = lib.tidesdb_cf_set_commit_hook(self._db._db, self._cf, nil, nil)
     check_result(result, "failed to clear commit hook")
+end
+
+-- Copy the first n entries of a C array into a Lua list
+local function list_from_c(array, n)
+    local list = {}
+    for i = 0, n - 1 do
+        list[i + 1] = tonumber(array[i])
+    end
+    return list
+end
+
+-- Statistics for this column family. The level lists hold num_levels entries, L1 first.
+-- name is the family's current name, which reflects a rename where the handle's name does
+-- not.
+function ColumnFamily:get_stats()
+    check_db(self._db)
+    local c_stats = ffi.new("tidesdb_cf_stats_t")
+    local result = lib.tidesdb_get_cf_stats(self._cf, c_stats)
+    check_result(result, "failed to get column family stats")
+
+    local n = c_stats.num_levels
+    return {
+        name = ffi.string(c_stats.config.name),
+        num_levels = n,
+        config = cf_config_from_c(c_stats.config),
+        level_sizes = list_from_c(c_stats.level_sizes, n),
+        level_num_sstables = list_from_c(c_stats.level_num_sstables, n),
+        level_key_counts = list_from_c(c_stats.level_key_counts, n),
+        level_tombstone_counts = list_from_c(c_stats.level_tombstone_counts, n),
+        total_keys = tonumber(c_stats.total_keys),
+        total_data_size = tonumber(c_stats.total_data_size),
+        avg_key_size = c_stats.avg_key_size,
+        avg_value_size = c_stats.avg_value_size,
+        read_amp = c_stats.read_amp,
+        btree_total_nodes = tonumber(c_stats.btree_total_nodes),
+        btree_max_height = tonumber(c_stats.btree_max_height),
+        btree_avg_height = c_stats.btree_avg_height,
+        total_tombstones = tonumber(c_stats.total_tombstones),
+        tombstone_ratio = c_stats.tombstone_ratio,
+        max_sst_density = c_stats.max_sst_density,
+        max_sst_density_level = c_stats.max_sst_density_level,
+        wal_bytes_written = tonumber(c_stats.wal_bytes_written),
+        flush_bytes_written = tonumber(c_stats.flush_bytes_written),
+        compaction_bytes_written = tonumber(c_stats.compaction_bytes_written),
+        compaction_bytes_read = tonumber(c_stats.compaction_bytes_read),
+        user_bytes_written = tonumber(c_stats.user_bytes_written),
+        compaction_count = tonumber(c_stats.compaction_count),
+        unflushed_key_count = tonumber(c_stats.unflushed_key_count),
+        filter_resident_bytes = tonumber(c_stats.filter_resident_bytes),
+    }
+end
+
+-- Estimate the number of distinct keys in this column family
+function ColumnFamily:estimate_cardinality()
+    check_db(self._db)
+    local estimate = ffi.new("uint64_t[1]")
+    local result = lib.tidesdb_cf_estimate_cardinality(self._cf, estimate)
+    check_result(result, "failed to estimate cardinality")
+    return tonumber(estimate[0])
+end
+
+-- Describe the key range [key_a, key_b) for a query planner. sstables_overlapping is the
+-- sorted runs a scan would merge, estimated_keys the live keys the range holds, and
+-- keys_exact whether that figure was counted rather than estimated.
+function ColumnFamily:range_stats(key_a, key_b)
+    check_db(self._db)
+    local out = ffi.new("tidesdb_range_stats_t")
+    local result = lib.tidesdb_range_stats(self._db._db, self._cf, key_a, #key_a, key_b, #key_b,
+        out)
+    check_result(result, "failed to get range stats")
+    return {
+        sstables_overlapping = tonumber(out.sstables_overlapping),
+        estimated_keys = tonumber(out.estimated_keys),
+        keys_exact = out.keys_exact ~= 0,
+    }
 end
 
 tidesdb.ColumnFamily = ColumnFamily
@@ -1579,6 +1680,152 @@ function TidesDB:checkpoint()
     check_db(self)
     local result = lib.tidesdb_checkpoint(self._db)
     check_result(result, "failed to checkpoint")
+end
+
+-- Database statistics. global_seq and min_snapshot_seq are sequences and come back as
+-- uint64_t cdata; every other figure is a number.
+function TidesDB:get_db_stats()
+    check_db(self)
+    local c_stats = ffi.new("tidesdb_db_stats_t")
+    local result = lib.tidesdb_get_db_stats(self._db, c_stats)
+    check_result(result, "failed to get database stats")
+
+    return {
+        num_column_families = c_stats.num_column_families,
+        immutable_memtable_count = c_stats.immutable_memtable_count,
+        compaction_pending_count = c_stats.compaction_pending_count,
+        total_sstable_count = c_stats.total_sstable_count,
+        total_data_size_bytes = tonumber(c_stats.total_data_size_bytes),
+        num_open_sstables = c_stats.num_open_sstables,
+        global_seq = c_stats.global_seq,
+        min_snapshot_seq = c_stats.min_snapshot_seq,
+        active_txn_count = c_stats.active_txn_count,
+        txn_memory_bytes = tonumber(c_stats.txn_memory_bytes),
+        txn_commits = tonumber(c_stats.txn_commits),
+        txn_conflicts = tonumber(c_stats.txn_conflicts),
+        memtable_bytes = tonumber(c_stats.memtable_bytes),
+        is_flushing = c_stats.is_flushing ~= 0,
+        next_cf_index = tonumber(c_stats.next_cf_index),
+        wal_generation = tonumber(c_stats.wal_generation),
+        flush_count = tonumber(c_stats.flush_count),
+        compaction_count = tonumber(c_stats.compaction_count),
+        flush_bytes_written = tonumber(c_stats.flush_bytes_written),
+        compaction_bytes_written = tonumber(c_stats.compaction_bytes_written),
+        compaction_bytes_read = tonumber(c_stats.compaction_bytes_read),
+        wal_bytes_written = tonumber(c_stats.wal_bytes_written),
+        user_bytes_written = tonumber(c_stats.user_bytes_written),
+        vlog_file_size = tonumber(c_stats.vlog_file_size),
+        vlog_value_count = tonumber(c_stats.vlog_value_count),
+        vlog_used_bytes = tonumber(c_stats.vlog_used_bytes),
+        vlog_stored_bytes = tonumber(c_stats.vlog_stored_bytes),
+        vlog_live_bytes = tonumber(c_stats.vlog_live_bytes),
+        vlog_segment_count = tonumber(c_stats.vlog_segment_count),
+        vlog_bytes_written = tonumber(c_stats.vlog_bytes_written),
+        vlog_dead_bytes = tonumber(c_stats.vlog_dead_bytes),
+        vlog_reclaim_calls = tonumber(c_stats.vlog_reclaim_calls),
+        vlog_reclaim_passes = tonumber(c_stats.vlog_reclaim_passes),
+        vlog_segments_retired = tonumber(c_stats.vlog_segments_retired),
+        vlog_segments_drainable = tonumber(c_stats.vlog_segments_drainable),
+        writes_throttled = tonumber(c_stats.writes_throttled),
+        writes_blocked = tonumber(c_stats.writes_blocked),
+        write_stall_us = tonumber(c_stats.write_stall_us),
+        write_stall_ceiling_hits = tonumber(c_stats.write_stall_ceiling_hits),
+    }
+end
+
+function TidesDB:get_cache_stats()
+    check_db(self)
+    local c_stats = ffi.new("tidesdb_cache_stats_t")
+    local result = lib.tidesdb_get_cache_stats(self._db, c_stats)
+    check_result(result, "failed to get cache stats")
+
+    return {
+        enabled = c_stats.enabled ~= 0,
+        total_entries = tonumber(c_stats.total_entries),
+        total_bytes = tonumber(c_stats.total_bytes),
+        hits = tonumber(c_stats.hits),
+        misses = tonumber(c_stats.misses),
+        hit_rate = c_stats.hit_rate,
+        num_partitions = tonumber(c_stats.num_partitions),
+    }
+end
+
+-- Where writers have been made to wait since the database opened, keyed by the library's
+-- short name for each reason. Each entry holds count, total_us and max_us.
+function TidesDB:get_stall_stats()
+    check_db(self)
+    local c_stats = ffi.new("tidesdb_stall_stats_t")
+    local result = lib.tidesdb_get_stall_stats(self._db, c_stats)
+    check_result(result, "failed to get stall stats")
+
+    local stats = {}
+    for reason = 0, lib.TDB_STALL_COUNT - 1 do
+        local stat = c_stats.reasons[reason]
+        stats[tidesdb.stall_reason_name(reason)] = {
+            count = tonumber(stat.count),
+            total_us = tonumber(stat.total_us),
+            max_us = tonumber(stat.max_us),
+        }
+    end
+    return stats
+end
+
+-- What each class of file asked of the device since the database opened, keyed by the
+-- library's short name for each class. Each entry holds ops, bytes, total_us and max_us.
+function TidesDB:get_io_stats()
+    check_db(self)
+    local c_stats = ffi.new("tidesdb_io_stats_t")
+    local result = lib.tidesdb_get_io_stats(self._db, c_stats)
+    check_result(result, "failed to get io stats")
+
+    local stats = {}
+    for class = 0, lib.TDB_IO_COUNT - 1 do
+        local stat = c_stats.classes[class]
+        stats[tidesdb.io_class_name(class)] = {
+            ops = tonumber(stat.ops),
+            bytes = tonumber(stat.bytes),
+            total_us = tonumber(stat.total_us),
+            max_us = tonumber(stat.max_us),
+        }
+    end
+    return stats
+end
+
+local function encoding_stats(db, fn, context)
+    check_db(db)
+    local out = ffi.new("tidesdb_encoding_stats_t[?]", tidesdb.MAX_ENCODING_CHAINS)
+    local count = ffi.new("size_t[1]")
+    local result = fn(db._db, out, tidesdb.MAX_ENCODING_CHAINS, count)
+    check_result(result, context)
+
+    local stats = {}
+    for i = 0, tonumber(count[0]) - 1 do
+        local e = out[i]
+        local stored = tonumber(e.stored_bytes)
+        local logical = tonumber(e.logical_bytes)
+        table.insert(stats, {
+            ids = list_from_c(e.ids, e.id_count),
+            logical_bytes = logical,
+            stored_bytes = stored,
+            item_count = tonumber(e.item_count),
+            ratio = stored > 0 and logical / stored or 0,
+        })
+    end
+    return stats
+end
+
+-- What each encoding chain achieved on the key logs, one entry per chain the live sstables
+-- were written with. ids lists the CompressionAlgorithm ids in the order applied and is
+-- empty for data stored verbatim; ratio is logical_bytes over stored_bytes.
+function TidesDB:get_klog_encoding_stats()
+    return encoding_stats(self, lib.tidesdb_get_klog_encoding_stats,
+        "failed to get klog encoding stats")
+end
+
+-- The same for the values separated into the value log
+function TidesDB:get_vlog_encoding_stats()
+    return encoding_stats(self, lib.tidesdb_get_vlog_encoding_stats,
+        "failed to get vlog encoding stats")
 end
 
 tidesdb.TidesDB = TidesDB
