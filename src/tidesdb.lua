@@ -536,6 +536,14 @@ tidesdb.IsolationLevel = {
     SERIALIZABLE = 4,
 }
 
+-- Transaction lifecycle states, as Transaction:state() reports them
+tidesdb.TxnState = {
+    ACTIVE = 0,
+    PREPARED = 1,
+    COMMITTED = 2,
+    ABORTED = 3,
+}
+
 -- TidesDBError class
 local TidesDBError = {}
 TidesDBError.__index = TidesDBError
@@ -951,6 +959,8 @@ function Transaction:put(cf, key, value, ttl)
     check_result(result, "failed to put key-value pair")
 end
 
+-- Read a key at the transaction snapshot, recording the read for conflict detection. Raises
+-- TDB_ERR_NOT_FOUND when the key is absent, deleted or expired.
 function Transaction:get(cf, key)
     check_txn(self)
     local value_ptr = ffi.new("uint8_t*[1]")
@@ -958,6 +968,81 @@ function Transaction:get(cf, key)
     local result = lib.tidesdb_txn_get(self._txn, cf._cf, key, #key, value_ptr, value_size)
     check_result(result, "failed to get value")
     return take_buffer(value_ptr[0], value_size[0])
+end
+
+-- Read a key without recording it for conflict detection, for existence probes such as
+-- uniqueness checks that should not add to the read set
+function Transaction:get_notrack(cf, key)
+    check_txn(self)
+    local value_ptr = ffi.new("uint8_t*[1]")
+    local value_size = ffi.new("size_t[1]")
+    local result = lib.tidesdb_txn_get_notrack(self._txn, cf._cf, key, #key, value_ptr, value_size)
+    check_result(result, "failed to get value")
+    return take_buffer(value_ptr[0], value_size[0])
+end
+
+-- Whether a key exists at the transaction snapshot, without recording the read
+function Transaction:contains(cf, key)
+    check_txn(self)
+    local result = lib.tidesdb_txn_contains(self._txn, cf._cf, key, #key)
+    if result == tidesdb.TDB_ERR_NOT_FOUND then
+        return false
+    end
+    check_result(result, "failed to check key")
+    return true
+end
+
+-- A key's expiry as an absolute Unix timestamp in seconds, or -1 when it never expires.
+-- Raises TDB_ERR_NOT_FOUND for a key that is absent, deleted or expired.
+function Transaction:get_ttl(cf, key)
+    check_txn(self)
+    local ttl = ffi.new("time_t[1]")
+    local result = lib.tidesdb_txn_get_ttl(self._txn, cf._cf, key, #key, ttl)
+    check_result(result, "failed to get ttl")
+    return tonumber(ttl[0])
+end
+
+-- Sequences are 64-bit unsigned, beyond what a Lua number holds exactly, so they travel as
+-- uint64_t cdata. A plain number is accepted where one is passed in.
+local function to_seq(seq)
+    if type(seq) == "number" then
+        if seq < 0 or seq ~= math.floor(seq) then
+            error(TidesDBError.new("a sequence is a non-negative integer",
+                tidesdb.TDB_ERR_INVALID_ARGS))
+        end
+    end
+    return ffi.cast("uint64_t", seq)
+end
+
+-- Read the newest committed version of a key instead of the snapshot's, for a caller that
+-- holds its own lock on the key. The transaction's own write is returned as in get. Returns
+-- the value, or nil when the key is absent, and the sequence to pass to set_write_base as
+-- uint64_t cdata, which is returned for an absent key too. Below SNAPSHOT isolation this is
+-- get with a sequence of 0.
+function Transaction:get_latest(cf, key)
+    check_txn(self)
+    local value_ptr = ffi.new("uint8_t*[1]")
+    local value_size = ffi.new("size_t[1]")
+    local seq = ffi.new("uint64_t[1]")
+    local result = lib.tidesdb_txn_get_latest(self._txn, cf._cf, key, #key, value_ptr,
+        value_size, seq)
+    if result == tidesdb.TDB_ERR_NOT_FOUND then
+        return nil, seq[0]
+    end
+    check_result(result, "failed to get latest value")
+    return take_buffer(value_ptr[0], value_size[0]), seq[0]
+end
+
+-- After writing a key from a get_latest read, check the write at commit against versions
+-- committed after base instead of after the snapshot. Also valid for a key every writer
+-- commits together with such a key, such as a row's index entries. The lowest base for a
+-- key is kept, it is capped at the first get_latest of the key, and a rollback to a
+-- savepoint drops the bases noted after it. A base above what has committed raises
+-- TDB_ERR_INVALID_ARGS. Below SNAPSHOT isolation this does nothing.
+function Transaction:set_write_base(cf, key, base)
+    check_txn(self)
+    local result = lib.tidesdb_txn_set_write_base(self._txn, cf._cf, key, #key, to_seq(base))
+    check_result(result, "failed to set write base")
 end
 
 function Transaction:delete(cf, key)
@@ -972,6 +1057,28 @@ function Transaction:single_delete(cf, key)
     check_txn(self)
     local result = lib.tidesdb_txn_single_delete(self._txn, cf._cf, key, #key)
     check_result(result, "failed to single delete key")
+end
+
+-- Delete every key in [lo, hi). A nil or empty hi runs to the end of the family. One entry
+-- covers every key in the range, including keys written before it; a newer write inside the
+-- range survives it. Each bound is at most MAX_RANGE_BOUND_SIZE bytes and lo must not be
+-- empty.
+function Transaction:delete_range(cf, lo, hi)
+    check_txn(self)
+    local hi_ptr, hi_len = nil, 0
+    if hi ~= nil and #hi > 0 then
+        hi_ptr = hi
+        hi_len = #hi
+    end
+    local result = lib.tidesdb_txn_delete_range(self._txn, cf._cf, lo, #lo, hi_ptr, hi_len)
+    check_result(result, "failed to delete range")
+end
+
+-- Delete every key that begins with prefix, which must not be empty
+function Transaction:delete_prefix(cf, prefix)
+    check_txn(self)
+    local result = lib.tidesdb_txn_delete_prefix(self._txn, cf._cf, prefix, #prefix)
+    check_result(result, "failed to delete prefix")
 end
 
 -- Commit. TDB_ERR_CONFLICT and a TDB_ERR_LOCKED raised behind a backup have both aborted the
@@ -989,11 +1096,67 @@ function Transaction:rollback()
 end
 
 -- Discard the transaction's state, committed or not, and begin it again at a new isolation
--- level and a fresh snapshot
+-- level and a fresh snapshot. Iterators still open under it are detached.
 function Transaction:reset(isolation)
     check_txn(self)
     local result = lib.tidesdb_txn_reset(self._txn, isolation)
     check_result(result, "failed to reset transaction")
+end
+
+-- Bound how long this transaction may stay active, in seconds from this call, overriding
+-- the database's txn_timeout_seconds. nil, zero or a negative value clears the timeout. The
+-- next operation after the deadline aborts the transaction and raises TDB_ERR_TXN_EXPIRED.
+function Transaction:set_timeout(seconds)
+    check_txn(self)
+    local result = lib.tidesdb_txn_set_timeout(self._txn, seconds or 0)
+    check_result(result, "failed to set transaction timeout")
+end
+
+-- Ask for the transaction to be aborted. Its next operation, commit included, aborts it and
+-- raises TDB_ERR_TXN_ABORTED. A prepared or already resolved transaction is not affected.
+function Transaction:request_abort()
+    check_txn(self)
+    lib.tidesdb_txn_request_abort(self._txn)
+end
+
+-- The sequence ceiling the transaction's reads filter at, as uint64_t cdata. UINT64_MAX at
+-- READ_UNCOMMITTED, the current sequence at READ_COMMITTED, and the sequence frozen at
+-- begin for REPEATABLE_READ and stronger.
+function Transaction:read_snapshot()
+    check_txn(self)
+    return lib.tidesdb_txn_read_snapshot(self._txn)
+end
+
+-- The lifecycle state, one of tidesdb.TxnState
+function Transaction:state()
+    check_txn(self)
+    local state = ffi.new("tidesdb_txn_state_t[1]")
+    local result = lib.tidesdb_txn_state(self._txn, state)
+    check_result(result, "failed to get transaction state")
+    return tonumber(state[0])
+end
+
+-- Two-phase commit, phase one. Runs the commit's conflict checks and durably logs the write
+-- batch under xid, leaving the writes invisible until commit_prepared or rollback_prepared.
+-- Like commit, a TDB_ERR_CONFLICT or a TDB_ERR_LOCKED behind a backup aborts the transaction.
+function Transaction:prepare(xid)
+    check_txn(self)
+    local result = lib.tidesdb_txn_prepare(self._txn, xid, #xid)
+    check_result(result, "failed to prepare transaction")
+end
+
+-- Two-phase commit, phase two. A TDB_ERR_LOCKED behind a backup or a transient I/O failure
+-- leaves the transaction prepared, so the call can be made again.
+function Transaction:commit_prepared()
+    check_txn(self)
+    local result = lib.tidesdb_txn_commit_prepared(self._txn)
+    check_result(result, "failed to commit prepared transaction")
+end
+
+function Transaction:rollback_prepared()
+    check_txn(self)
+    local result = lib.tidesdb_txn_rollback_prepared(self._txn)
+    check_result(result, "failed to rollback prepared transaction")
 end
 
 function Transaction:savepoint(name)
@@ -1039,17 +1202,56 @@ end
 tidesdb.Transaction = Transaction
 
 -- A committed transaction synchronously invokes the column family's commit hook
--- (a LuaJIT FFI callback) from inside tidesdb_txn_commit. LuaJIT cannot run an
--- FFI callback that is reached from JIT-compiled code -- once the commit trace is
--- hot it aborts with "PANIC: bad callback". Force the commit path to stay
--- interpreted so the hook is always invoked from the interpreter. Guarded so the
--- module still loads under a plain (non-JIT) Lua interpreter.
+-- (a LuaJIT FFI callback) from inside tidesdb_txn_commit and
+-- tidesdb_txn_commit_prepared. LuaJIT cannot run an FFI callback that is reached
+-- from JIT-compiled code -- once the commit trace is hot it aborts with
+-- "PANIC: bad callback". Force both commit paths to stay interpreted so the hook
+-- is always invoked from the interpreter. Guarded so the module still loads under
+-- a plain (non-JIT) Lua interpreter.
 do
     local ok, jit = pcall(require, "jit")
     if ok and jit and jit.off then
         jit.off(Transaction.commit)
+        jit.off(Transaction.commit_prepared)
     end
 end
+
+-- Snapshot class. A snapshot names the database as it stood when it was taken and holds
+-- the reclamation floor there while it lives, which costs what a long running transaction
+-- costs. Every transaction begun at it must be freed before it is released.
+local Snapshot = {}
+Snapshot.__index = Snapshot
+
+function Snapshot.new(snapshot_ptr, db)
+    local self = setmetatable({}, Snapshot)
+    self._snapshot = snapshot_ptr
+    self._db = db
+    self._released = false
+    db._snapshots[self] = true
+    return self
+end
+
+-- The sequence the snapshot reads at, as uint64_t cdata
+function Snapshot:seq()
+    if self._released then
+        error(TidesDBError.new("Snapshot is released"))
+    end
+    return lib.tidesdb_snapshot_seq(self._snapshot)
+end
+
+function Snapshot:release()
+    if not self._released and self._snapshot ~= nil then
+        lib.tidesdb_snapshot_release(self._snapshot)
+        self._released = true
+        self._db._snapshots[self] = nil
+    end
+end
+
+function Snapshot:free()
+    self:release()
+end
+
+tidesdb.Snapshot = Snapshot
 
 -- TidesDB class
 local TidesDB = {}
@@ -1199,6 +1401,79 @@ function TidesDB:begin_txn_with_isolation(isolation)
     local result = lib.tidesdb_txn_begin_with_isolation(self._db, isolation, txn_ptr)
     check_result(result, "failed to begin transaction with isolation")
     return Transaction.new(txn_ptr[0], self)
+end
+
+-- Begin a transaction at the column family's default_isolation_level
+function TidesDB:begin_txn_cf(cf)
+    check_db(self)
+    local txn_ptr = ffi.new("tidesdb_txn_t*[1]")
+    local result = lib.tidesdb_txn_begin_cf(self._db, cf._cf, txn_ptr)
+    check_result(result, "failed to begin transaction for column family")
+    return Transaction.new(txn_ptr[0], self)
+end
+
+-- Take a snapshot of the database as it stands now
+function TidesDB:snapshot()
+    check_db(self)
+    local snapshot_ptr = ffi.new("tidesdb_snapshot_t*[1]")
+    local result = lib.tidesdb_snapshot_create(self._db, snapshot_ptr)
+    check_result(result, "failed to create snapshot")
+    return Snapshot.new(snapshot_ptr[0], self)
+end
+
+-- Begin a transaction whose reads resolve as of a snapshot. The snapshot must outlive it.
+function TidesDB:begin_txn_at_snapshot(snapshot)
+    check_db(self)
+    if snapshot._released then
+        error(TidesDBError.new("Snapshot is released"))
+    end
+    local txn_ptr = ffi.new("tidesdb_txn_t*[1]")
+    local result = lib.tidesdb_txn_begin_at_snapshot(self._db, snapshot._snapshot, txn_ptr)
+    check_result(result, "failed to begin transaction at snapshot")
+    return Transaction.new(txn_ptr[0], self)
+end
+
+-- Begin a transaction reading as of a sequence, uint64_t cdata or a number. Raises
+-- TDB_ERR_TOO_OLD once a collection has run below it; a sequence stays readable only while
+-- an open transaction or a snapshot holds the floor under it.
+function TidesDB:begin_txn_at_seq(seq)
+    check_db(self)
+    local txn_ptr = ffi.new("tidesdb_txn_t*[1]")
+    local result = lib.tidesdb_txn_begin_at_seq(self._db, to_seq(seq), txn_ptr)
+    check_result(result, "failed to begin transaction at sequence")
+    return Transaction.new(txn_ptr[0], self)
+end
+
+-- The oldest sequence begin_txn_at_seq still accepts, as uint64_t cdata. It only rises.
+function TidesDB:oldest_readable_seq()
+    check_db(self)
+    return lib.tidesdb_oldest_readable_seq(self._db)
+end
+
+-- List the transactions durably prepared before the last shutdown and never resolved, as
+-- a list of {xid = string, txn = Transaction}, each txn in the PREPARED state for the
+-- coordinator to finish with commit_prepared or rollback_prepared. The set is fixed when
+-- the database opens, so resolve each entry once.
+function TidesDB:recover_prepared()
+    check_db(self)
+    local count = ffi.new("int[1]")
+    local result = lib.tidesdb_recover_prepared(self._db, nil, 0, count)
+    check_result(result, "failed to count prepared transactions")
+    local n = count[0]
+    if n == 0 then
+        return {}
+    end
+    local out = ffi.new("tidesdb_prepared_txn_t[?]", n)
+    result = lib.tidesdb_recover_prepared(self._db, out, n, count)
+    check_result(result, "failed to recover prepared transactions")
+    local prepared = {}
+    for i = 0, count[0] - 1 do
+        table.insert(prepared, {
+            xid = ffi.string(out[i].xid, out[i].xid_size),
+            txn = Transaction.new(out[i].txn, self),
+        })
+    end
+    return prepared
 end
 
 -- The memtable is shared by every column family, so flushing is a database operation.
