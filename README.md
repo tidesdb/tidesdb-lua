@@ -2,21 +2,11 @@
 
 tidesdb-lua is the official Lua binding for TidesDB.
 
-TidesDB is a fast and efficient key-value storage engine library written in C. The underlying data structure is based on a log-structured merge-tree (LSM-tree). This Lua binding provides a safe, idiomatic Lua interface to TidesDB with full support for all features.
+TidesDB is a fast and efficient key-value storage engine library written in C. The underlying data structure is based on a log-structured merge-tree (LSM-tree). This Lua binding uses the LuaJIT FFI to provide an idiomatic Lua interface to TidesDB with full support for all features.
 
-## Features
+This release targets TidesDB 10.3.0. Coming from tidesdb-lua 0.7.x on TidesDB 9, read [Migrating from 0.7.x](doc/lua.md#migrating-from-07x) first.
 
-- MVCC with five isolation levels from READ UNCOMMITTED to SERIALIZABLE
-- Column families (isolated key-value stores with independent configuration)
-- Bidirectional iterators with forward/backward traversal and seek support
-- TTL (time to live) support with automatic key expiration
-- LZ4, LZ4 Fast, ZSTD, Snappy, or no compression
-- Bloom filters with configurable false positive rates
-- Global block CLOCK cache for hot blocks
-- Savepoints for partial transaction rollback
-- Six built-in comparators plus custom registration
-
-For Lua usage you can go to the TidesDB Lua Reference [here](https://tidesdb.com/reference/lua/).
+For the Lua reference see [doc/lua.md](doc/lua.md) or the [TidesDB Lua Reference](https://tidesdb.com/docs/v10/bindings/lua/reference/).
 
 ## License
 
