@@ -113,6 +113,22 @@ local function sleep(seconds)
     end
 end
 
+-- Calls fn until it stops reporting TDB_ERR_LOCKED, which compaction, rename, clone and a
+-- runtime config update return while a background compaction holds the family
+local function retry_locked(fn)
+    local deadline = os.time() + 10
+    while true do
+        local ok, err = pcall(fn)
+        if ok then
+            return
+        end
+        if type(err) ~= "table" or not err.is_locked or not err:is_locked() or os.time() >= deadline then
+            error(err, 0)
+        end
+        nap()
+    end
+end
+
 local function wait_for_flush(db)
     local deadline = os.time() + 10
     while db:is_flushing() and os.time() < deadline do
@@ -1216,7 +1232,7 @@ function tests.test_rename_column_family()
     local cf = db:get_column_family("old_cf")
     put_one(db, cf, "key1", "value1")
 
-    db:rename_column_family("old_cf", "new_cf")
+    retry_locked(function() db:rename_column_family("old_cf", "new_cf") end)
 
     assert_code(function()
         db:get_column_family("old_cf")
@@ -1245,7 +1261,7 @@ function tests.test_clone_column_family()
     txn:commit()
     txn:free()
 
-    db:clone_column_family("source_cf", "cloned_cf")
+    retry_locked(function() db:clone_column_family("source_cf", "cloned_cf") end)
     local cloned_cf = db:get_column_family("cloned_cf")
 
     local read_txn = db:begin_txn()
@@ -1309,7 +1325,7 @@ function tests.test_compact()
     wait_for_flush(db)
 
     local before = cf:get_stats().compaction_count
-    cf:compact()
+    retry_locked(function() cf:compact() end)
     assert_true(cf:get_stats().compaction_count > before, "compact ran a pass")
 
     local txn = db:begin_txn()
@@ -1336,7 +1352,7 @@ function tests.test_compact_range()
     end
     wait_for_flush(db)
 
-    cf:compact_range("key:01:0001", "key:02:0050")
+    retry_locked(function() cf:compact_range("key:01:0001", "key:02:0050") end)
 
     local read_txn = db:begin_txn()
     assert_eq(read_txn:get(cf, "key:04:0010"), "v:10", "key outside compacted range should be unchanged")
@@ -1350,8 +1366,8 @@ function tests.test_compact_range()
         cf:compact_range("", "")
     end, tidesdb.TDB_ERR_INVALID_ARGS, "both empty endpoints should fail")
 
-    cf:compact_range(nil, "key:01:0050")
-    cf:compact_range("key:04:0001", nil)
+    retry_locked(function() cf:compact_range(nil, "key:01:0050") end)
+    retry_locked(function() cf:compact_range("key:04:0001", nil) end)
 
     db:close()
     print("PASS: test_compact_range")
@@ -1430,7 +1446,7 @@ function tests.test_update_runtime_config()
     config.l1_file_count_trigger = 9
     config.bloom_fpr = 0.005
     config.keep_values_inline = true
-    cf:update_runtime_config(config, false)
+    retry_locked(function() cf:update_runtime_config(config, false) end)
 
     local updated = cf:get_stats().config
     assert_eq(updated.l1_file_count_trigger, 9, "l1_file_count_trigger should be updated")
